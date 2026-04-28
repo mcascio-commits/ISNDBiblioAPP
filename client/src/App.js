@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { api } from './api';
 import { CSS, GENRES, ANNEES, formatDate, today, isLate } from './constants';
-import { Modal, BookForm, LoanModal, PrintCDU } from './components';
+import { Modal, BookForm, LoanModal, PrintCDU, AdminGenres } from './components';
 
 // ══════════════════════════════════════════════════════════════════════════
 //  LOGIN
@@ -54,15 +54,32 @@ function Login({ onLogin }) {
 function AdminDashboard({ setPage }) {
   const [stats, setStats] = useState(null);
   const [livres, setLivres] = useState([]);
+  const [importing, setImporting] = useState(false);
+  const [importMsg, setImportMsg] = useState('');
 
   useEffect(() => {
     api.getStats().then(setStats).catch(() => {});
     api.getLivres().then(setLivres).catch(() => {});
   }, []);
 
-  const genreCounts = GENRES.map(g => ({
-    g, n: livres.filter(l => l.genre === g).length
-  })).filter(x => x.n > 0).sort((a,b) => b.n - a.n);
+  const handleImport = async () => {
+    if (!window.confirm('Importer les ~200 livres du document Word ?\n\nLes livres déjà existants ne seront pas dupliqués (protection contre les doublons).')) return;
+    setImporting(true); setImportMsg('');
+    try {
+      const r = await api.importLivres();
+      setImportMsg(`✅ Import terminé — ${r.total} livres au total dans la base.`);
+      api.getStats().then(setStats).catch(() => {});
+      api.getLivres().then(setLivres).catch(() => {});
+    } catch (err) {
+      setImportMsg('❌ Erreur : ' + err.message);
+    }
+    setImporting(false);
+  };
+
+  const genreCounts = livres.length
+    ? Object.entries(livres.reduce((acc, l) => { acc[l.genre] = (acc[l.genre]||0)+1; return acc; }, {}))
+        .sort((a,b)=>b[1]-a[1])
+    : [];
 
   return (
     <div>
@@ -102,13 +119,26 @@ function AdminDashboard({ setPage }) {
           📅 <strong>{stats.aujourd_hui} livre{stats.aujourd_hui>1?'s':''}</strong> doi{stats.aujourd_hui>1?'vent':'t'} être rendu{stats.aujourd_hui>1?'s':''} aujourd'hui.
         </div>
       )}
+
+      {/* Import des livres */}
+      <div style={{ background:'var(--parch2)', border:'1.5px solid var(--border)', borderRadius:'var(--r)', padding:'1rem 1.2rem', marginTop:'1.5rem', display:'flex', alignItems:'center', justifyContent:'space-between', flexWrap:'wrap', gap:'1rem' }}>
+        <div>
+          <div style={{ fontWeight:600, color:'var(--forest)', marginBottom:'.2rem' }}>📥 Import de la liste de livres (document Word)</div>
+          <div style={{ fontSize:'.85rem', color:'#666' }}>Importe les ~200 livres de la bibliothèque de français. Les doublons sont ignorés automatiquement.</div>
+          {importMsg && <div style={{ marginTop:'.5rem', fontSize:'.88rem', color: importMsg.startsWith('✅') ? '#155724' : '#721c24', fontWeight:600 }}>{importMsg}</div>}
+        </div>
+        <button className="btn btn-primary" onClick={handleImport} disabled={importing}>
+          {importing ? <><span className="spinner"/> Import en cours…</> : '📥 Importer les livres'}
+        </button>
+      </div>
+
       {genreCounts.length > 0 && (
         <div style={{ marginTop:'1.5rem' }}>
           <div style={{ fontFamily:"'Playfair Display',serif", fontWeight:600, marginBottom:'.8rem', color:'var(--forest)', fontSize:'1.05rem' }}>
             Répartition par genre
           </div>
           <div style={{ display:'flex', flexWrap:'wrap', gap:'.5rem' }}>
-            {genreCounts.map(({g,n}) => (
+            {genreCounts.map(([g,n]) => (
               <span key={g} className="badge badge-blue" style={{ fontSize:'.88rem', padding:'.3rem .8rem' }}>
                 {g} <strong>({n})</strong>
               </span>
@@ -229,8 +259,8 @@ function AdminLivres() {
         </Modal>
       )}
       {modal==='loan' && selected && (
-        <LoanModal livre={selected} onCancel={()=>setModal(null)}
-          onSave={async (data) => { await api.addEmprunt(data); await load(); setModal(null); }} />
+        <LoanModal livreInitial={selected} onCancel={()=>setModal(null)}
+          onSave={async (data) => { await api.addEmpruntBatch(data); await load(); setModal(null); }} />
       )}
       {modal==='cdu' && selected && <PrintCDU livre={selected} onClose={()=>setModal(null)} />}
     </div>
@@ -277,7 +307,7 @@ function AdminEmprunts() {
         <div className="table-wrap">
           <table>
             <thead><tr>
-              <th>Livre</th><th>CDU</th><th>Élève</th><th>Classe</th>
+              <th>Livre</th><th>CDU</th><th>Emprunteur</th><th>Classe / Matière</th>
               <th>Emprunté le</th><th>Retour prévu</th><th>Statut</th>
               {tab!=='tous'&&<th>Action</th>}
             </tr></thead>
@@ -291,8 +321,8 @@ function AdminEmprunts() {
                       <div style={{ fontSize:'.75rem', color:'#666', fontStyle:'italic' }}>{e.auteur}</div>
                     </td>
                     <td><code style={{ fontFamily:'monospace', fontSize:'.82rem', fontWeight:700 }}>{e.cdu}</code></td>
-                    <td style={{ fontWeight:600 }}>{e.eleve_nom} {e.eleve_prenom}</td>
-                    <td><span className="badge badge-blue">{e.eleve_classe}</span></td>
+                    <td style={{ fontWeight:600 }}>{e.eleve_type==="prof" ? "👩‍🏫 " : "🎓 "}{e.eleve_nom} {e.eleve_prenom}</td>
+                    <td><span className="badge badge-blue">{e.eleve_type==="prof" ? (e.eleve_matiere||"Prof") : (e.eleve_classe||"—")}</span></td>
                     <td>{formatDate(e.date_emprunt)}</td>
                     <td style={{ color:late?'var(--red)':undefined, fontWeight:late?700:undefined }}>
                       {formatDate(e.date_retour)}{late&&' ⚠️'}
@@ -324,75 +354,101 @@ function AdminEmprunts() {
 //  ADMIN — ÉLÈVES
 // ══════════════════════════════════════════════════════════════════════════
 function AdminEleves() {
+  const [tab,     setTab]     = useState('eleve'); // 'eleve' | 'prof'
   const [eleves,  setEleves]  = useState([]);
   const [search,  setSearch]  = useState('');
   const [modal,   setModal]   = useState(false);
-  const [form,    setForm]    = useState({ nom:'', prenom:'', classe:'' });
+  const [form,    setForm]    = useState({ nom:'', prenom:'', classe:'', matiere:'' });
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
     setLoading(true);
-    try { setEleves(await api.getEleves(search)); }
+    try { setEleves(await api.getEleves(search, tab)); }
     catch {}
     setLoading(false);
-  }, [search]);
+  }, [search, tab]);
 
   useEffect(() => { const t = setTimeout(load, 300); return () => clearTimeout(t); }, [load]);
 
-  const addEleve = async () => {
+  const addPerson = async () => {
     if (!form.nom.trim()||!form.prenom.trim()) { alert('Nom et prénom requis.'); return; }
-    await api.addEleve(form);
-    setForm({ nom:'', prenom:'', classe:'' }); setModal(false); load();
+    if (tab==='eleve' && !form.classe.trim()) { alert('La classe est requise.'); return; }
+    await api.addEleve({ ...form, type: tab });
+    setForm({ nom:'', prenom:'', classe:'', matiere:'' }); setModal(false); load();
   };
 
-  const deleteEleve = async (id) => {
-    if (!window.confirm('Supprimer cet élève ?')) return;
+  const deletePerson = async (id) => {
+    if (!window.confirm(`Supprimer cet ${tab==='prof'?'enseignant':'élève'} ?`)) return;
     await api.deleteEleve(id); load();
   };
+
+  const isProfTab = tab === 'prof';
 
   return (
     <div>
       <div className="section-title">
-        Élèves enregistrés ({eleves.length})
-        <button className="btn btn-primary btn-sm" onClick={()=>setModal(true)}>+ Ajouter un élève</button>
+        Emprunteurs enregistrés
+        <button className="btn btn-primary btn-sm" onClick={()=>setModal(true)}>
+          + {isProfTab ? 'Ajouter un professeur' : 'Ajouter un élève'}
+        </button>
       </div>
+
+      <div className="tabs">
+        <button className={`tab ${tab==='eleve'?'active':''}`} onClick={()=>setTab('eleve')}>🎓 Élèves</button>
+        <button className={`tab ${tab==='prof'?'active':''}`}  onClick={()=>setTab('prof')}>👩‍🏫 Professeurs</button>
+      </div>
+
       <div className="search-bar">
-        <input className="search-input" placeholder="Rechercher un élève…" value={search} onChange={e=>setSearch(e.target.value)} />
+        <input className="search-input" placeholder={`Rechercher un ${isProfTab?'professeur':'élève'}…`} value={search} onChange={e=>setSearch(e.target.value)} />
       </div>
+
       {loading ? <div className="empty">⏳ Chargement…</div> : (
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Nom</th><th>Prénom</th><th>Classe</th><th>Emprunts actifs</th><th>Action</th></tr></thead>
+            <thead>
+              <tr>
+                <th>Nom</th><th>Prénom</th>
+                <th>{isProfTab ? 'Matière' : 'Classe'}</th>
+                <th>Emprunts actifs</th><th>Action</th>
+              </tr>
+            </thead>
             <tbody>
               {eleves.length===0 ? (
-                <tr><td colSpan={5} style={{ textAlign:'center', padding:'2rem', color:'#888', fontStyle:'italic' }}>Aucun élève.</td></tr>
+                <tr><td colSpan={5} style={{ textAlign:'center', padding:'2rem', color:'#888', fontStyle:'italic' }}>
+                  Aucun {isProfTab?'professeur':'élève'} enregistré.
+                </td></tr>
               ) : eleves.map(u=>(
                 <tr key={u.id}>
                   <td style={{ fontWeight:600 }}>{u.nom}</td>
                   <td>{u.prenom}</td>
-                  <td><span className="badge badge-blue">{u.classe}</span></td>
+                  <td><span className="badge badge-blue">{isProfTab ? (u.matiere||'—') : (u.classe||'—')}</span></td>
                   <td>
                     <span className={`badge ${parseInt(u.emprunts_actifs)>0?'badge-gold':'badge-gray'}`}>
                       {u.emprunts_actifs} livre{u.emprunts_actifs!=='1'?'s':''}
                     </span>
                   </td>
-                  <td><button className="btn btn-danger btn-sm" onClick={()=>deleteEleve(u.id)}>🗑️</button></td>
+                  <td><button className="btn btn-danger btn-sm" onClick={()=>deletePerson(u.id)}>🗑️</button></td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+
       {modal && (
-        <Modal title="Ajouter un élève" onClose={()=>setModal(false)}>
+        <Modal title={`Ajouter un ${isProfTab?'professeur':'élève'}`} onClose={()=>setModal(false)}>
           <div className="form-row">
             <div className="form-group"><label>Nom</label><input autoFocus value={form.nom} onChange={e=>setForm(f=>({...f,nom:e.target.value}))} /></div>
             <div className="form-group"><label>Prénom</label><input value={form.prenom} onChange={e=>setForm(f=>({...f,prenom:e.target.value}))} /></div>
           </div>
-          <div className="form-group"><label>Classe</label><input value={form.classe} onChange={e=>setForm(f=>({...f,classe:e.target.value}))} placeholder="ex: 3B" /></div>
+          {isProfTab ? (
+            <div className="form-group"><label>Matière enseignée</label><input value={form.matiere} onChange={e=>setForm(f=>({...f,matiere:e.target.value}))} placeholder="ex: Français" /></div>
+          ) : (
+            <div className="form-group"><label>Classe</label><input value={form.classe} onChange={e=>setForm(f=>({...f,classe:e.target.value}))} placeholder="ex: 3B" /></div>
+          )}
           <div style={{ display:'flex', gap:'.7rem', justifyContent:'flex-end' }}>
             <button className="btn btn-ghost" onClick={()=>setModal(false)}>Annuler</button>
-            <button className="btn btn-primary" onClick={addEleve}>Enregistrer</button>
+            <button className="btn btn-primary" onClick={addPerson}>Enregistrer</button>
           </div>
         </Modal>
       )}
@@ -424,7 +480,7 @@ function PublicCatalogue() {
 
   const handleLoan = async (data) => {
     try {
-      await api.addEmprunt(data);
+      await api.addEmpruntBatch({ livre_ids: [data.livre_id], eleve_id: data.eleve_id, date_retour: data.date_retour });
       const livre = livres.find(l => l.id === data.livre_id);
       const eleves = await api.getElevesPublic();
       const eleve = eleves.find(e => e.id === data.eleve_id);
@@ -538,7 +594,7 @@ function PublicCatalogue() {
         </Modal>
       )}
 
-      {loanModal && <LoanModal livre={loanModal} onCancel={()=>setLoanModal(null)} onSave={handleLoan} />}
+      {loanModal && <LoanModal livreInitial={loanModal} onCancel={()=>setLoanModal(null)} onSave={handleLoan} />}
 
       {confirm && (
         <Modal title="✅ Emprunt enregistré !" onClose={()=>setConfirm(null)}>
@@ -612,7 +668,8 @@ export default function App() {
                     </span>
                   )}
                 </button>
-                <button className={`nav-btn ${page==='eleves'?'active':''}`} onClick={()=>setPage('eleves')}>🎓 Élèves</button>
+                <button className={`nav-btn ${page==='eleves'?'active':''}`} onClick={()=>setPage('eleves')}>🎓 Élèves & Profs</button>
+                <button className={`nav-btn ${page==='genres'?'active':''}`} onClick={()=>setPage('genres')}>🏷️ Genres</button>
                 <button className="nav-btn" style={{ opacity:.75 }} onClick={logout}>↩ Déconnexion</button>
               </>
             ) : (
@@ -632,6 +689,7 @@ export default function App() {
           {admin && page==='livres'     && <AdminLivres />}
           {admin && page==='emprunts'   && <AdminEmprunts />}
           {admin && page==='eleves'     && <AdminEleves />}
+          {admin && page==='genres'     && <AdminGenres />}
         </main>
       </div>
     </>
